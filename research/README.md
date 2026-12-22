@@ -1,12 +1,12 @@
 # DuckDB-Zarr GeoZarr SQL research
 
-Experimental research branch. See the [quickstart](QUICKSTART.md) for installation, [limitations](LIMITATIONS.md) for supported scope, and examples for [basic selection](examples/basic-selection/README.md), [native reductions](examples/native-reductions/README.md) and [agricultural analytics](examples/agricultural-analytics/README.md). The pinned base is DuckDB-Zarr upstream `425160886bb513094e3e37b91de5a1cf9b4104ca`. The intended fork is `https://github.com/DonvanGrobler/duckdb-zarr`; this package contains local patches only. It does not publish a branch, extension, issue or PR. The engine is **unmodified** stock DuckDB 2.0.1 (`8d78114e90a53823803660bf821f6073ac87da8c`). No GDAL read path, engine patch, private C++ ABI bridge, accepting predicates, or transparent aggregate rewrite.
+Experimental research branch. See the [quickstart](QUICKSTART.md) for installation, [limitations](LIMITATIONS.md) for supported scope, and examples for [basic selection](examples/basic-selection/README.md), [native reductions](examples/native-reductions/README.md) and [agricultural analytics](examples/agricultural-analytics/README.md). The pinned base is DuckDB-Zarr upstream `425160886bb513094e3e37b91de5a1cf9b4104ca`. The [public research branch](https://github.com/DonvanGrobler/duckdb-zarr/tree/research/geozarr-sql) contains the source and examples. Build it locally to run these experiments. The community extension has a separate distribution. The engine is **unmodified** stock DuckDB 2.0.1 (`8d78114e90a53823803660bf821f6073ac87da8c`). No GDAL read path, engine patch, private C++ ABI bridge, accepting predicates, or transparent aggregate rewrite.
 
 ## Linux AMD64 reproduction
 
 Requirements: clean local clone containing the pinned revision; Git, Rust **1.100.1** (`rustup toolchain install 1.100.1` and select it), C compiler and system OpenSSL development headers/pkg-config, Python 3.12 with `duckdb==2.0.1`. The clean-build compiler profile is release, LTO disabled, debuginfo stripped, system OpenSSL; Cargo.lock pins all Rust dependencies (including zarrs 0.23.10 and duckdb/libduckdb-sys 1.20001.0). `cargo build --locked` fetches public crates when needed; set `P2_OFFLINE=1` only if a validated local Cargo registry cache already contains the locked dependencies. The source does not require the frozen experiment workspace or dataset files.
 
-From the already patched research branch run:
+After following the [checkout instructions](QUICKSTART.md), run these commands from the repository root.
 
 ```sh
 python3 -m venv .venv
@@ -63,7 +63,7 @@ python research/generate_typed_fixtures.py /path/to/typed-fixtures
 python research/typed_gate.py /path/to/typed-fixtures /path/to/stock-baseline/zarr.duckdb_extension /path/to/integrated/zarr.duckdb_extension /path/to/integrated/zarrv2.duckdb_extension
 ```
 
-The baseline is the pinned **unmodified** stock extension build; use its source and same locked release profile, not an arbitrary signed community artifact. The separate P2 evidence archive contains U4d and B5b full test sources and evidence; these historical files are not installation prerequisites. The integrated branch and proposed research directory are source-only. The ordinary stable ABI was preserved in the registration, but a full 1.5.6/WASM compatibility release has not been requalified for the combined branch.
+The baseline is the pinned **unmodified** stock extension build; use its source and same locked release profile, not an arbitrary signed community artifact. The separate P2 evidence archive contains U4d and B5b full test sources and evidence; these historical files are not installation prerequisites. The research branch distributes source only. The ordinary stable ABI was preserved in the registration, but a full 1.5.6/WASM compatibility release has not been requalified for the combined branch.
 
 ## P3 agricultural analytics demonstration
 
