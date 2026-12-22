@@ -9,11 +9,6 @@
 
 ## GeoZarr SQL research
 
-**Read the illustrated series**
-
-1. [How much of a satellite archive does one question need?](research/articles/reader.md) — chunk layout, coordinate pruning and a parcel query.
-2. [How DuckDB calculated one average from nine chunks](research/articles/reductions.md) — missing observations, native reductions and workload trade-offs.
-
 **AI assistance.** Donvan Grobler directed this research. ChatGPT, Codex and Dot assisted with implementation, test design, benchmark analysis and documentation for the research branch.
 
 The source-only demonstration targets **stock DuckDB 2.0.1 on Linux x86-64**. It compares ordinary `read_zarr` with separately loaded, experimental coordinate pruning and explicit chunk-local numeric reductions. It includes a synthetic agricultural SQL example combining Zarr arrays, GeoParquet parcels and tabular data. Nothing here claims automatic geometry pruning or transparent aggregate pushdown.
