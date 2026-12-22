@@ -1,0 +1,13 @@
+capability,upstream_pinned,V1_integrated,V2_experimental_off,V2_experimental_chunk,V2_experimental_cell,B5b_reducer,notes
+Execution state,bind cursor,execution-local,execution-local,execution-local,execution-local,execution-local,immutable reader planning shared; diagnostic bind restrictions exception
+B1a dense emit,no,eligible,eligible,eligible,eligible,not applicable,masked or clipped/ragged/subset cases fall back; B1a requires aligned fixed unmasked values and no active axis masks
+B1b coordinate emit,no,eligible,eligible,eligible,eligible,not applicable,aligned dense coordinate only and no active masks
+U4d typed planning,no,no,no,yes,yes,no,public unstable v2; equality and supported typed direct range conjunctions; uncertain BETWEEN enclosure; unsupported fallback
+Automatic chunk prune,no,no,no,yes,yes,no,explicit bounds supported separately in all applicable scans
+Automatic cell selection,no,no,no,no,yes,no,intersects explicit bounds; residual fully retained
+SQL residual,DuckDB,DuckDB,DuckDB,DuckDB,DuckDB,not input filtering,never accepts predicates; stale masks still unsafe
+B5b exact Float32,no,no,no,no,no,yes,explicit bounds only; separate state/merge
+B3 affine,no,no,no,no,no,no,optional assessment only; coordinate-provider ambiguity needs separate gate
+B2 private bridge,no,no,no,no,no,no,excluded
+Modified engine,no,no,no,no,no,no,excluded
+GDAL raster,no,no,no,no,no,no,excluded

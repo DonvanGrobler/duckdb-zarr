@@ -7,6 +7,7 @@ use duckdb::vtab::{BindInfo, InitInfo, TableFunctionInfo, VTab, Value};
 use zarrs::array::ArraySubset;
 
 use crate::selection::Selection;
+use crate::zarr_reader::sink::{ChunkSink, VectorSink};
 use crate::zarr_reader::anndata;
 use crate::zarr_reader::bounds::{chunks_with_kept, index_mask, parse_endpoint, RawBound};
 use crate::zarr_reader::meta::{
@@ -29,6 +30,7 @@ use crate::zarr_reader::types::{
 type RangeCache = HashMap<(String, u64), (Arc<MajorRange>, u64)>;
 
 pub struct ReadZarrBind {
+    pub output_names: Vec<String>,
     pub table_shape: Vec<u64>,
     pub table_chunk_shape: Vec<u64>,
     pub columns: Vec<ColumnDef>,
@@ -42,7 +44,6 @@ pub struct ReadZarrBind {
     pub plan: ScanPlan,
     /// Per dimension: indices that survive bounds= (None means unrestricted).
     pub index_masks: Vec<Option<Vec<bool>>>,
-    pub next_unit: AtomicUsize,
 }
 
 /// How a table's rows are produced. A table's rows are the cells its
@@ -67,12 +68,6 @@ pub struct CellScan {
     /// Data variables whose chunk shape differs from the table's plan grid.
     /// They are read as an array subset per work unit instead of one chunk.
     pub subset_reads: HashSet<String>,
-    /// For sparse matrices in the table: decoded ranges of a matrix's major
-    /// axis, shared by the work units across each range so that its entries
-    /// are read once, not once per chunk of the minor axis. Keyed by variable
-    /// and range start; the count is how many work units have yet to use the
-    /// range, and the entry is dropped after the last one.
-    pub sparse_ranges: Mutex<RangeCache>,
     /// The outer axis of the work-unit order. Only matrices with this major
     /// axis use `sparse_ranges`.
     pub cached_major_axis: usize,
@@ -81,7 +76,7 @@ pub struct CellScan {
 }
 
 impl ReadZarrBind {
-    fn n_units(&self) -> usize {
+    pub(crate) fn n_units(&self) -> usize {
         match &self.plan {
             ScanPlan::Cells(cells) => cells.work_units.len(),
             ScanPlan::StoredEntries { blocks, .. } => blocks.len(),
@@ -94,22 +89,32 @@ impl ReadZarrBind {
     }
 }
 
-// SAFETY: All fields are Send+Sync: AtomicUsize, HashMap with Send values, Vec.
+// SAFETY: All fields are Send+Sync. Scan progress and decoded range use counts
+// live in ReadZarrInit, not in this bound plan.
 // DuckDB calls bind once; the resulting data is read-only during scan.
 unsafe impl Send for ReadZarrBind {}
 unsafe impl Sync for ReadZarrBind {}
 
 // ---------------------------------------------------------------------------
-// InitData — mutable per-thread state.
+// InitData — state owned by a single execution of the bound scan.
 // ---------------------------------------------------------------------------
 
 pub struct ReadZarrInit {
-    /// Maps schema column index → output-vector index (sorted by schema index).
+    /// Maps declared schema column index → output-vector index.
     /// Explicit mapping avoids any assumption about the order DuckDB returns projected indices.
     pub projected_cols: HashMap<usize, usize>,
     /// For each data column, in order, whether it is projected. A sparse table
     /// skips reading the values of the others.
     pub projected_vars: Vec<bool>,
+    next_unit: AtomicUsize,
+    pub(crate) diagnostic_ordinals: Option<Vec<usize>>,
+    pub(crate) diagnostic_masks: Option<Vec<Option<Vec<bool>>>>,
+    /// For sparse matrices in the table: decoded ranges of a matrix's major
+    /// axis, shared by the work units across each range so that its entries
+    /// are read once, not once per chunk of the minor axis. Keyed by variable
+    /// and range start; the count is how many work units have yet to use the
+    /// range, and the entry is dropped after the last one.
+    sparse_ranges: Mutex<RangeCache>,
     pub inner: Mutex<LocalState>,
 }
 
@@ -128,7 +133,7 @@ pub struct LocalState {
 }
 
 // SAFETY: projected_cols is written once at init and read-only thereafter.
-// inner is a Mutex<LocalState>, so concurrent access is synchronized.
+// The work-unit cursor is atomic, and other mutable fields are protected by mutexes.
 unsafe impl Send for ReadZarrInit {}
 unsafe impl Sync for ReadZarrInit {}
 
@@ -144,51 +149,75 @@ impl VTab for ReadZarrVTab {
 
     /// Resolve the requested array or group and construct its SQL-visible scan.
     fn bind(bind: &BindInfo) -> Result<Self::BindData, Box<dyn std::error::Error>> {
-        let path_val = bind.get_parameter(0);
-        let store_path = path_val.to_string();
-
-        // Optional dims= named parameter: a list of dimension names,
-        // e.g. read_zarr(store, dims=['time','lat','lon']).
-        let requested_dims: Option<Vec<String>> = bind
-            .get_named_parameter("dims")
-            .map(parse_dims_param)
-            .transpose()?;
-        // Optional table_name= named parameter (quoted alias "table"=; TABLE
-        // is a DuckDB keyword): a table's name as read_zarr_tables gives it,
-        // e.g. read_zarr(store, table_name := 'time_lat_lon'). Selects the same
-        // table as its dims= list.
-        let requested_table = match (
-            bind.get_named_parameter("table_name"),
-            bind.get_named_parameter("table"),
-        ) {
-            (Some(_), Some(_)) => {
-                return Err("use either table_name= or \"table\"=, not both".into())
-            }
-            (name, alias) => name.or(alias).map(|value| value.to_string()),
-        };
-        if requested_table.is_some() && requested_dims.is_some() {
-            return Err("use either table_name= or dims=, not both".into());
+        let data = bind_read_plan(bind)?;
+        for (name, col) in data.output_names.iter().zip(&data.columns) {
+            bind.add_result_column(name, col.on_disk_dtype.to_duckdb_type(&col.encoding));
         }
-        let selection = Selection::from_bind(bind)?;
-        if requested_table.is_some() && matches!(selection, Selection::Array(_)) {
-            return Err("use either table_name= or array_path=, not both".into());
-        }
+        Ok(data)
+    }
 
-        // Mirrors xarray.open_zarr's decode_times=: on by default, opt out to see
-        // the raw CF offsets instead of TIMESTAMPs.
-        let decode_times = bind
-            .get_named_parameter("decode_times")
-            .map(|value| value.is_null() || value.to_bool())
-            .unwrap_or(true);
+    fn supports_pushdown() -> bool {
+        true
+    }
 
-        let bounds: Vec<RawBound> = bind
-            .get_named_parameter("bounds")
-            .map(parse_bounds_param)
-            .transpose()?
-            .unwrap_or_default();
+    fn init(init: &InitInfo) -> Result<Self::InitData, Box<dyn std::error::Error>> {
+        let bind = unsafe { &*init.get_bind_data::<ReadZarrBind>() };
+        init.set_max_threads(bind.n_units().max(1) as u64);
 
-        let fs = unsafe { extract_file_system(bind) };
-        let store = open_store(&store_path, Some(fs))?;
+        Ok(init_reader(bind, init.get_column_indices().into_iter().map(|i| i as usize)))
+    }
+
+    fn func(
+        func: &TableFunctionInfo<Self>,
+        output: &mut DataChunkHandle,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let bind = func.get_bind_data();
+        let init = func.get_init_data();
+        let size = unsafe { duckdb::ffi::duckdb_vector_size() as usize };
+        let rows = scan_reader(bind, init, output, size)?;
+        output.set_len(rows);
+        Ok(())
+    }
+
+    fn parameters() -> Option<Vec<duckdb::core::LogicalTypeHandle>> {
+        Some(vec![LogicalTypeId::Varchar.into()])
+    }
+
+    fn named_parameters() -> Option<Vec<(String, duckdb::core::LogicalTypeHandle)>> {
+        let mut params = vec![
+            (
+                "dims".to_string(),
+                LogicalTypeHandle::list(&LogicalTypeId::Varchar.into()),
+            ),
+            ("table_name".to_string(), LogicalTypeId::Varchar.into()),
+            ("table".to_string(), LogicalTypeId::Varchar.into()),
+            ("decode_times".to_string(), LogicalTypeId::Boolean.into()),
+            (
+                "bounds".to_string(),
+                LogicalTypeHandle::list(&LogicalTypeHandle::list(&LogicalTypeId::Varchar.into())),
+            ),
+        ];
+        params.extend(Selection::named_parameters());
+        Some(params)
+    }
+}
+
+/// Resolve an API-neutral read request using a storage adapter selected by the caller.
+pub(crate) fn bind_reader(
+    store_path: &str,
+    store: ZarrStore,
+    requested_dims: Option<Vec<String>>,
+    requested_table: Option<String>,
+    selection: Selection,
+    decode_times: bool,
+    bounds: &[RawBound],
+) -> Result<ReadZarrBind, Box<dyn std::error::Error>> {
+    if requested_table.is_some() && requested_dims.is_some() {
+        return Err("use either table_name= or dims=, not both".into());
+    }
+    if requested_table.is_some() && matches!(selection, Selection::Array(_)) {
+        return Err("use either table_name= or array_path=, not both".into());
+    }
         let node = match selection {
             Selection::Array(requested) => {
                 // Only this one array is needed. Listing requires consolidated
@@ -197,7 +226,7 @@ impl VTab for ReadZarrVTab {
                 // an OME-Zarr store served over HTTP without consolidation) the
                 // array still reads by array_path, with dimensions synthesized as
                 // integer indices.
-                let array_names = crate::zarr_reader::meta::list_array_names(&store_path, &store)
+                let array_names = crate::zarr_reader::meta::list_array_names(store_path, &store)
                     .unwrap_or_default();
                 let (array_name, table) =
                     array_path_table(&store, &array_names, &requested, requested_dims.as_deref())?;
@@ -211,12 +240,11 @@ impl VTab for ReadZarrVTab {
                     }
                 }
                 return finish_bind(
-                    bind,
                     store,
                     &table,
                     decode_times,
                     ColumnNames::ArrayPath,
-                    &bounds,
+                    bounds,
                 );
             }
             // One node (Zarr group) of the store, the root unless group_path=
@@ -225,15 +253,15 @@ impl VTab for ReadZarrVTab {
             Selection::Store => String::new(),
         };
 
-        let array_names = crate::zarr_reader::meta::list_array_names(&store_path, &store)?;
+        let array_names = crate::zarr_reader::meta::list_array_names(store_path, &store)?;
         if array_names.is_empty() {
             return Err(format!("no Zarr arrays found in '{store_path}'").into());
         }
 
         let shown = tree::display_group(&node);
-        tree::ensure_group_exists(&store_path, &array_names, &node)?;
+        tree::ensure_group_exists(store_path, &array_names, &node)?;
         let store_tree = StoreTree::load_for_node(&store, &array_names, &node)?;
-        anndata::check_group_path(&store_path, store_tree.layout.as_ref(), &node)?;
+        anndata::check_group_path(store_path, store_tree.layout.as_ref(), &node)?;
         let node_tables = store_tree.tables(&node);
         if let Some(msg) = node_tables.misaligned {
             return Err(msg.into());
@@ -268,7 +296,7 @@ impl VTab for ReadZarrVTab {
                         .collect::<Vec<_>>()
                 )
             })?,
-            None => table_with_dims(tables, requested_dims.as_deref(), &store_path, &shown)?,
+            None => table_with_dims(tables, requested_dims.as_deref(), store_path, &shown)?,
         };
         let wanted = &table.dims;
 
@@ -285,28 +313,19 @@ impl VTab for ReadZarrVTab {
             .into());
         }
         finish_bind(
-            bind,
             store,
             table,
             decode_times,
             ColumnNames::Basename,
-            &bounds,
+            bounds,
         )
-    }
+}
 
-    fn supports_pushdown() -> bool {
-        true
-    }
-
-    fn init(init: &InitInfo) -> Result<Self::InitData, Box<dyn std::error::Error>> {
-        let bind = unsafe { &*init.get_bind_data::<ReadZarrBind>() };
-        init.set_max_threads(bind.n_units().max(1) as u64);
-
-        // DuckDB guarantees output.flat_vector(i) in scan() corresponds to
-        // get_column_indices()[i] from init(). Do NOT sort — sorting destroys
-        // the positional relationship and scrambles output in JOIN context.
-        let projected_cols: HashMap<usize, usize> = init
-            .get_column_indices()
+pub(crate) fn init_reader(
+    bind: &ReadZarrBind,
+    columns: impl IntoIterator<Item = usize>,
+) -> ReadZarrInit {
+        let projected_cols: HashMap<usize, usize> = columns
             .into_iter()
             .enumerate()
             .map(|(out_idx, col_idx)| (col_idx as usize, out_idx))
@@ -318,9 +337,13 @@ impl VTab for ReadZarrVTab {
             .filter(|(_, c)| !c.is_coord)
             .map(|(i, _)| projected_cols.contains_key(&i))
             .collect();
-        Ok(ReadZarrInit {
+        ReadZarrInit {
             projected_cols,
             projected_vars,
+            next_unit: AtomicUsize::new(0),
+            diagnostic_ordinals: None,
+            diagnostic_masks: None,
+            sparse_ranges: Mutex::new(HashMap::new()),
             inner: Mutex::new(LocalState {
                 current_unit_idx: usize::MAX,
                 current_chunk_values: HashMap::new(),
@@ -329,35 +352,38 @@ impl VTab for ReadZarrVTab {
                 chunk_rows: 0,
                 done: false,
             }),
-        })
-    }
+        }
+}
 
-    fn func(
-        func: &TableFunctionInfo<Self>,
-        output: &mut DataChunkHandle,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let bind = func.get_bind_data();
-        let init = func.get_init_data();
+/// Scan work units and write through a typed sink shared by both API adapters.
+pub(crate) fn scan_reader(
+    bind: &ReadZarrBind,
+    init: &ReadZarrInit,
+    output: &mut impl ChunkSink,
+    vector_size: usize,
+) -> Result<usize, Box<dyn std::error::Error>> {
         let projected = &init.projected_cols;
         let mut state = init.inner.lock().unwrap();
 
         if state.done {
-            output.set_len(0);
-            return Ok(());
+            return Ok(0);
         }
 
-        let vector_size = unsafe { duckdb::ffi::duckdb_vector_size() as usize };
         let mut rows_written = 0usize;
 
         while rows_written < vector_size {
             // If we've exhausted the current chunk, move to the next work unit.
             if state.row_cursor >= state.chunk_rows {
                 // Claim the next work unit atomically (supports parallel morsel theft).
-                let unit_idx = bind.next_unit.fetch_add(1, Ordering::Relaxed);
-                if unit_idx >= bind.n_units() {
+                let claimed = init.next_unit.fetch_add(1, Ordering::Relaxed);
+                let index = match &init.diagnostic_ordinals {
+                    Some(ordinals) => ordinals.get(claimed).copied(),
+                    None => (claimed < bind.n_units()).then_some(claimed),
+                };
+                let Some(unit_idx) = index else {
                     state.done = true;
                     break;
-                }
+                };
                 let cells = match &bind.plan {
                     ScanPlan::Cells(cells) => cells,
                     ScanPlan::StoredEntries { blocks, .. } => {
@@ -375,7 +401,7 @@ impl VTab for ReadZarrVTab {
                 };
                 let wu = &cells.work_units[unit_idx];
                 // Decode chunk for each data variable.
-                let chunk_values = decode_work_unit(bind, cells, wu, projected)?;
+                let chunk_values = decode_work_unit(bind, init, cells, wu, projected)?;
                 let chunk_rows = compute_chunk_rows(wu, &bind.table_shape, &bind.table_chunk_shape);
                 state.current_unit_idx = unit_idx;
                 state.current_chunk_values = chunk_values;
@@ -419,8 +445,9 @@ impl VTab for ReadZarrVTab {
                 wu,
                 &bind.table_shape,
                 &bind.table_chunk_shape,
-                &bind.index_masks,
+                init.diagnostic_masks.as_deref().unwrap_or(&bind.index_masks),
                 &state.current_chunk_values,
+                cells.subset_reads.is_empty() && bind.sparse.is_empty(),
                 output,
                 rows_written,
                 state.row_cursor,
@@ -432,31 +459,7 @@ impl VTab for ReadZarrVTab {
             rows_written += written;
         }
 
-        output.set_len(rows_written);
-        Ok(())
-    }
-
-    fn parameters() -> Option<Vec<duckdb::core::LogicalTypeHandle>> {
-        Some(vec![LogicalTypeId::Varchar.into()])
-    }
-
-    fn named_parameters() -> Option<Vec<(String, duckdb::core::LogicalTypeHandle)>> {
-        let mut params = vec![
-            (
-                "dims".to_string(),
-                LogicalTypeHandle::list(&LogicalTypeId::Varchar.into()),
-            ),
-            ("table_name".to_string(), LogicalTypeId::Varchar.into()),
-            ("table".to_string(), LogicalTypeId::Varchar.into()),
-            ("decode_times".to_string(), LogicalTypeId::Boolean.into()),
-            (
-                "bounds".to_string(),
-                LogicalTypeHandle::list(&LogicalTypeHandle::list(&LogicalTypeId::Varchar.into())),
-            ),
-        ];
-        params.extend(Selection::named_parameters());
-        Some(params)
-    }
+        Ok(rows_written)
 }
 
 // ---------------------------------------------------------------------------
@@ -582,7 +585,6 @@ enum ColumnNames {
 
 /// Resolve input arrays, register unique output names, and construct the scan plan.
 fn finish_bind(
-    bind: &BindInfo,
     store: ZarrStore,
     table: &Table,
     decode_times: bool,
@@ -628,8 +630,8 @@ fn finish_bind(
     // column called `obs` or `Obs`) or an earlier column (`A` and `a`) keeps its
     // store path instead (`obs/obs`), as array_path= names it.
     let mut used: HashSet<String> = table.dims.iter().map(|d| tree::fold_case(d)).collect();
+    let mut output_names = Vec::with_capacity(columns.len());
     for col in &columns {
-        let duckdb_type = col.on_disk_dtype.to_duckdb_type(&col.encoding);
         let basename = tree::basename(&col.name);
         let collides = matches!(names, ColumnNames::Basename)
             && !col.is_coord
@@ -654,7 +656,7 @@ fn finish_bind(
         if !col.is_coord {
             used.insert(tree::fold_case(&display_name));
         }
-        bind.add_result_column(&display_name, duckdb_type);
+        output_names.push(display_name);
     }
 
     // Pre-open data variable arrays once at bind time.
@@ -758,6 +760,7 @@ fn finish_bind(
     };
 
     Ok(ReadZarrBind {
+        output_names,
         table_shape: table.shape.clone(),
         table_chunk_shape: table.chunk_shape.clone(),
         columns,
@@ -767,7 +770,6 @@ fn finish_bind(
         sparse,
         plan,
         index_masks,
-        next_unit: AtomicUsize::new(0),
     })
 }
 
@@ -801,7 +803,6 @@ fn cell_scan(
     CellScan {
         work_units,
         subset_reads,
-        sparse_ranges: Mutex::new(HashMap::new()),
         cached_major_axis,
         cached_range_uses: chunks_per_dim
             .get(1 - cached_major_axis)
@@ -847,6 +848,7 @@ const SPARSE_BLOCK_ENTRIES: u64 = 1 << 18;
 
 fn decode_work_unit(
     bind: &ReadZarrBind,
+    init: &ReadZarrInit,
     cells: &CellScan,
     wu: &WorkUnit,
     projected: &HashMap<usize, usize>,
@@ -868,7 +870,7 @@ fn decode_work_unit(
                 .zip(&bind.table_chunk_shape)
                 .map(|(i, c)| i * c)
                 .collect();
-            let range = sparse_range(bind, cells, &col.name, input, &origin)?;
+            let range = sparse_range(bind, init, cells, &col.name, input, &origin)?;
             let bytes = input.dense_chunk(&range, &origin, &bind.table_chunk_shape);
             let values =
                 FixedValues::new(bytes, input.dtype.clone(), col.encoding.clone(), None)
@@ -951,10 +953,11 @@ fn decode_work_unit(
 }
 
 /// The decoded major range of sparse matrix `name` that the dense chunk at
-/// `origin` lies in, from `cells.sparse_ranges` or else read now and kept for
+/// `origin` lies in, from `init.sparse_ranges` or else read now and kept for
 /// the other work units across the same range.
 fn sparse_range(
     bind: &ReadZarrBind,
+    init: &ReadZarrInit,
     cells: &CellScan,
     name: &str,
     input: &SparseInput,
@@ -981,12 +984,12 @@ fn sparse_range(
         }
         Some(range)
     };
-    if let Some(range) = take(&mut cells.sparse_ranges.lock().unwrap()) {
+    if let Some(range) = take(&mut init.sparse_ranges.lock().unwrap()) {
         return Ok(range);
     }
     let range = Arc::new(input.major_range(m0, m1)?);
     if uses > 1 {
-        let mut cache = cells.sparse_ranges.lock().unwrap();
+        let mut cache = init.sparse_ranges.lock().unwrap();
         // Another thread may have read the same range meanwhile.
         if take(&mut cache).is_none() {
             cache.insert(key, (range.clone(), uses - 1));
@@ -1023,7 +1026,8 @@ fn fill_chunk_slice(
     table_chunk_shape: &[u64],
     index_masks: &[Option<Vec<bool>>],
     chunk_values: &HashMap<String, UnitValues>,
-    output: &mut DataChunkHandle,
+    aligned_dense: bool,
+    output: &mut impl ChunkSink,
     vector_base: usize,
     chunk_row_start: usize,
     max_rows: usize,
@@ -1082,7 +1086,48 @@ fn fill_chunk_slice(
             None => continue,
         };
 
-        let mut vector = output.flat_vector(out_vec_idx);
+        let mut vector = output.vector(out_vec_idx);
+        // An emitted coordinate uses just one logical axis, never a padded
+        // physical value offset. Resolve the axis and writer once per slice.
+        if let Some(k) = col_def.dim_idx {
+            if aligned_dense
+                && chunk_shape == zarrs_shape
+                && index_masks.iter().all(Option::is_none)
+            {
+                let (origin, stride, extent) = (chunk_origin[k], strides[k], chunk_shape[k]);
+                if let Some(ca) = coord_arrays.get(&col_def.name) {
+                    for (i, &row) in selected.iter().enumerate() {
+                        ca.data.write_element(&mut vector, origin + (row / stride) % extent, vector_base + i);
+                    }
+                } else {
+                    // Same BIGINT vector and valid zero-based indices as the fallback.
+                    unsafe {
+                        let slot = vector.as_mut_ptr::<i64>();
+                        for (i, &row) in selected.iter().enumerate() {
+                            *slot.add(vector_base + i) = (origin + (row / stride) % extent) as i64;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        if col_def.dim_idx.is_none()
+            && index_masks.iter().all(Option::is_none)
+            && chunk_shape == zarrs_shape
+        {
+            let unit = chunk_values.get(&col_def.name).unwrap_or_else(|| {
+                unreachable!(
+                    "projected data variable '{}' missing from chunk_values",
+                    col_def.name
+                )
+            });
+            if unit.padded && unit.values.as_fixed().is_some() && unit.values.as_masked().is_none() {
+                for (out_i, &flat_row) in selected.iter().enumerate() {
+                    unit.values.write_element(&mut vector, flat_row, vector_base + out_i);
+                }
+                continue;
+            }
+        }
 
         for (out_i, &flat_row) in selected.iter().enumerate() {
             let dst = vector_base + out_i;
@@ -1135,7 +1180,7 @@ fn fill_sparse_rows(
     bind: &ReadZarrBind,
     major_axis: usize,
     block: &SparseBlock,
-    output: &mut DataChunkHandle,
+    output: &mut impl ChunkSink,
     vector_base: usize,
     row_start: usize,
     max_rows: usize,
@@ -1167,7 +1212,7 @@ fn fill_sparse_rows(
         let Some(&out_vec_idx) = projected.get(&col_idx) else {
             continue;
         };
-        let mut vector = output.flat_vector(out_vec_idx);
+        let mut vector = output.vector(out_vec_idx);
 
         if let Some(dim_k) = col_def.dim_idx {
             let indices = if dim_k == major_axis {
@@ -1211,3 +1256,55 @@ fn fill_sparse_rows(
     }
     (consumed, selected.len())
 }
+
+fn bind_read_plan(bind: &BindInfo) -> Result<ReadZarrBind, Box<dyn std::error::Error>> {
+        let path_val = bind.get_parameter(0);
+        let store_path = path_val.to_string();
+
+        // Optional dims= named parameter: a list of dimension names,
+        // e.g. read_zarr(store, dims=['time','lat','lon']).
+        let requested_dims: Option<Vec<String>> = bind
+            .get_named_parameter("dims")
+            .map(parse_dims_param)
+            .transpose()?;
+        // Optional table_name= named parameter (quoted alias "table"=; TABLE
+        // is a DuckDB keyword): a table's name as read_zarr_tables gives it,
+        // e.g. read_zarr(store, table_name := 'time_lat_lon'). Selects the same
+        // table as its dims= list.
+        let requested_table = match (
+            bind.get_named_parameter("table_name"),
+            bind.get_named_parameter("table"),
+        ) {
+            (Some(_), Some(_)) => {
+                return Err("use either table_name= or \"table\"=, not both".into())
+            }
+            (name, alias) => name.or(alias).map(|value| value.to_string()),
+        };
+        if requested_table.is_some() && requested_dims.is_some() {
+            return Err("use either table_name= or dims=, not both".into());
+        }
+        let selection = Selection::from_bind(bind)?;
+        if requested_table.is_some() && matches!(selection, Selection::Array(_)) {
+            return Err("use either table_name= or array_path=, not both".into());
+        }
+
+        // Mirrors xarray.open_zarr's decode_times=: on by default, opt out to see
+        // the raw CF offsets instead of TIMESTAMPs.
+        let decode_times = bind
+            .get_named_parameter("decode_times")
+            .map(|value| value.is_null() || value.to_bool())
+            .unwrap_or(true);
+
+        let bounds: Vec<RawBound> = bind
+            .get_named_parameter("bounds")
+            .map(parse_bounds_param)
+            .transpose()?
+            .unwrap_or_default();
+
+        let fs = unsafe { extract_file_system(bind) };
+        let store = open_store(&store_path, Some(fs))?;
+        bind_reader(&store_path, store, requested_dims, requested_table, selection, decode_times, &bounds)
+
+}
+#[path = "read_zarr_reduce.rs"]
+pub(crate) mod reduce;

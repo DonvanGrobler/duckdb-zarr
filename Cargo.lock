@@ -3161,6 +3161,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "duckdb",
+ "libduckdb-sys",
  "ndarray",
  "openssl",
  "rayon",

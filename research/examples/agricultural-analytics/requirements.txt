@@ -1,0 +1,6 @@
+duckdb==2.0.1
+numpy==2.3.4
+pyarrow==21.0.0
+pyproj==3.7.2
+shapely==2.1.2
+certifi==2026.11.20

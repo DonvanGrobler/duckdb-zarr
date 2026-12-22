@@ -33,3 +33,6 @@ demos/*/test-results/
 .cce/
 # Claude Code local settings written by cce init
 .claude/settings.local.json
+
+# Local research virtual environment
+.venv-research/

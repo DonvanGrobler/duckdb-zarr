@@ -4,6 +4,26 @@
 
 [![Main Extension Distribution Pipeline](https://github.com/alxmrs/duckdb-zarr/actions/workflows/MainDistributionPipeline.yml/badge.svg)](https://github.com/alxmrs/duckdb-zarr/actions/workflows/MainDistributionPipeline.yml)
 
+> [!NOTE]
+> **Research branch, not an upstream release.** This branch of the DuckDB-Zarr fork accompanies local reproducibility experiments with multidimensional arrays. The [upstream project](https://github.com/xqlsystems/duckdb-zarr) and its license, attribution and standard documentation are retained below. `INSTALL zarr FROM community` installs the upstream extension, not this research branch.
+
+## GeoZarr SQL research
+
+**AI assistance.** Donvan Grobler directed this research. ChatGPT, Codex and Dot assisted with implementation, test design, benchmark analysis and documentation for the research branch.
+
+The source-only demonstration targets **stock DuckDB 2.0.1 on Linux x86-64**. It compares ordinary `read_zarr` with separately loaded, experimental coordinate pruning and explicit chunk-local numeric reductions. It includes a synthetic agricultural SQL example combining Zarr arrays, GeoParquet parcels and tabular data. Nothing here claims automatic geometry pruning or transparent aggregate pushdown.
+
+```sql
+SELECT t, value
+FROM read_zarr_experimental('demo.zarr', pruning := 'cell')
+WHERE x = 4 AND y = 8
+ORDER BY t;
+```
+
+Pruning defaults to `off`; `chunk` and `cell` explicitly opt in for that scan. DuckDB retains the exact SQL filters. See the [quickstart](research/QUICKSTART.md) for a local build and generated fixture, the [research guide](research/README.md) for details, and [limitations](research/LIMITATIONS.md) before relying on these prototypes.
+
+---
+
 A Rust DuckDB extension that lets you query [Zarr](https://zarr.dev/) stores with SQL — in the same spirit as [xarray-sql](https://github.com/alxmrs/xarray-sql) and [zarr-datafusion](https://lib.rs/crates/zarr-datafusion), but as a first-class DuckDB extension with no external query engine.
 
 ```sql

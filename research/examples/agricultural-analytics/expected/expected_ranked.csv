@@ -1,0 +1,17 @@
+parcel_id,crop,soil,episodes,longest_observations,total_stress_observations,stress_precip_mm
+P05,Barley,Sand,1,8,8,24.0
+P09,Barley,Clay,1,8,8,24.0
+P13,Barley,Silt,1,8,8,24.0
+P06,Maize,Sand,1,5,5,20.0
+P10,Maize,Clay,1,5,5,20.0
+P14,Maize,Silt,1,5,5,20.0
+P01,Barley,Loam,2,4,7,21.0
+P02,Maize,Loam,1,3,3,12.0
+P03,Wheat,Loam,0,0,0,0.0
+P04,Rapeseed,Loam,0,0,0,0.0
+P07,Wheat,Sand,0,0,0,0.0
+P08,Rapeseed,Sand,0,0,0,0.0
+P11,Wheat,Clay,0,0,0,0.0
+P12,Rapeseed,Clay,0,0,0,0.0
+P15,Wheat,Silt,0,0,0,0.0
+P16,Rapeseed,Silt,0,0,0,0.0

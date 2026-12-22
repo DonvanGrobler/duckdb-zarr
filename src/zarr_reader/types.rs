@@ -1,7 +1,8 @@
 //! Column types from `zarr_core::types`, plus their DuckDB side: logical types
 //! and writing decoded elements into output vectors.
 
-use duckdb::core::{FlatVector, LogicalTypeHandle, LogicalTypeId};
+use duckdb::core::{LogicalTypeHandle, LogicalTypeId};
+use super::sink::VectorSink;
 
 pub use zarr_core::types::*;
 
@@ -45,11 +46,11 @@ impl DuckDbType for ZarrDtype {
 /// Writing decoded values into a DuckDB output vector.
 pub trait WriteElement {
     /// Write the element at row-major index `src_idx` into slot `dst` of `vector`.
-    fn write_element(&self, vector: &mut FlatVector<'_>, src_idx: usize, dst: usize);
+    fn write_element(&self, vector: &mut impl VectorSink, src_idx: usize, dst: usize);
 }
 
 impl WriteElement for dyn ColumnValues {
-    fn write_element(&self, vector: &mut FlatVector<'_>, src_idx: usize, dst: usize) {
+    fn write_element(&self, vector: &mut impl VectorSink, src_idx: usize, dst: usize) {
         if let Some(m) = self.as_masked() {
             if m.mask[src_idx] != 0 {
                 vector.set_null(dst);

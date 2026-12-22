@@ -1,4 +1,4 @@
-use duckdb::core::FlatVector;
+use super::sink::VectorSink;
 
 use zarr_core::decode::{
     matches_float_sentinel, matches_int_sentinel, read_as_f64_pub, read_int_as_i64_pub,
@@ -11,7 +11,7 @@ use super::types::{ColumnEncoding, FillSentinel, WriteElement, ZarrDtype};
 /// zarrs normalises all chunk bytes to the host's native byte order before returning
 /// them, so from_ne_bytes is always correct here.
 pub fn fill_scalar_element_pub(
-    vector: &mut FlatVector<'_>,
+    vector: &mut impl VectorSink,
     bytes: &[u8],
     dtype: &ZarrDtype,
     sentinel: &Option<FillSentinel>,
@@ -45,13 +45,12 @@ pub fn fill_scalar_element_pub(
 
 /// Copy one decoded string element into a DuckDB VARCHAR vector slot.
 pub fn fill_string_element_pub(
-    vector: &mut FlatVector<'_>,
+    vector: &mut impl VectorSink,
     strings: &[String],
     src_idx: usize,
     dst_idx: usize,
 ) {
-    use duckdb::core::Inserter;
-    vector.insert(dst_idx, strings[src_idx].as_str());
+    vector.write_string(dst_idx, strings[src_idx].as_str());
 }
 
 // ── Null-check helpers ────────────────────────────────────────────────────────
@@ -141,7 +140,7 @@ impl NullCheck for f64 {
 /// applying whatever CF decoding the column's bind-time encoding calls for.
 #[allow(clippy::too_many_arguments)]
 pub fn fill_element(
-    vector: &mut FlatVector<'_>,
+    vector: &mut impl VectorSink,
     bytes: &[u8],
     dtype: &ZarrDtype,
     encoding: &ColumnEncoding,

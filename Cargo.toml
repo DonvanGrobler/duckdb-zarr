@@ -76,3 +76,13 @@ openssl = { version = "0.10", features = ["vendored"] }
 # (zarrs' default) it never calls pthread_create, so it works without threads.
 [target.'cfg(not(all(target_os = "windows", target_env = "gnu")))'.dependencies]
 zarrs = { version = "0.23", default-features = false, features = ["blosc"] }
+
+[features]
+experimental-v2 = ["dep:libduckdb-sys"]
+advisory-observer = ["experimental-v2"]
+
+[dependencies.libduckdb-sys]
+version = "=1.20001.0"
+optional = true
+default-features = false
+features = ["loadable-extension-v2"]
